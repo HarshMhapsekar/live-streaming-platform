@@ -1,27 +1,43 @@
-import { Injectable, Inject } from '@nestjs/common';
-import Redis from 'ioredis';
+import { Injectable } from '@nestjs/common';
 
 @Injectable()
 export class StreamViewerService {
-  constructor(
-    @Inject('REDIS_CLIENT') private readonly redis: Redis,
-  ) {}
+  
+  // 🔥 In-memory viewer tracking
+  private viewers = new Map<number, Set<string>>();
 
-  async addViewer(streamId: number) {
-    return this.redis.incr(`stream:${streamId}:viewer_count`);
+  // ======================
+  // ADD VIEWER
+  // ======================
+  addViewer(streamId: number, userId: string) {
+    if (!this.viewers.has(streamId)) {
+      this.viewers.set(streamId, new Set());
+    }
+
+    this.viewers.get(streamId)!.add(userId);
   }
 
-  async removeViewer(streamId: number) {
-    const count = await this.redis.decr(`stream:${streamId}:viewer_count`);
-    return count < 0 ? 0 : count;
+  // ======================
+  // REMOVE VIEWER
+  // ======================
+  removeViewer(streamId: number, userId: string) {
+    const set = this.viewers.get(streamId);
+    if (set) {
+      set.delete(userId);
+    }
   }
 
-  async getViewerCount(streamId: number) {
-    const count = await this.redis.get(`stream:${streamId}:viewer_count`);
-    return Number(count) || 0;
+  // ======================
+  // COUNT VIEWERS
+  // ======================
+  getViewerCount(streamId: number): number {
+    return this.viewers.get(streamId)?.size || 0;
   }
 
-  async resetViewers(streamId: number) {
-    await this.redis.del(`stream:${streamId}:viewer_count`);
+  // ======================
+  // RESET VIEWERS (END STREAM)
+  // ======================
+  resetViewers(streamId: number) {
+    this.viewers.delete(streamId);
   }
 }

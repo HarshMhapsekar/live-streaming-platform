@@ -5,8 +5,8 @@ import Hls from "hls.js";
 import { io } from "socket.io-client";
 import { jwtDecode } from "jwt-decode";
 
-const SOCKET_URL = "http://192.168.0.107:3000";
-const HLS_BASE = "http://192.168.0.107:8080/live";
+const SOCKET_URL = "http://192.168.0.104:3000";
+const HLS_BASE = "http://192.168.0.104:8080/live";
 
 export default function Watch() {
   const { id } = useParams();
@@ -54,30 +54,71 @@ export default function Watch() {
     }
   }, [messages]);
 
+  // ======================
+  // LOAD STREAM (FIXED)
+  // ======================
   async function loadStream() {
     try {
       const res = await api.get(`/stream/${id}`);
+
+      console.log("STREAM:", res.data);
+
       const url = `${HLS_BASE}/${res.data.stream_key}.m3u8`;
+
+      console.log("HLS URL:", url);
 
       if (Hls.isSupported()) {
         const hls = new Hls({
           lowLatencyMode: true,
-          liveSyncDurationCount: 1,
-          liveMaxLatencyDurationCount: 2,
-          maxBufferLength: 5,
-          maxMaxBufferLength: 10,
+          liveSyncDurationCount: 2,
+          maxBufferLength: 10,
         });
+
         hlsRef.current = hls;
+
         hls.loadSource(url);
         hls.attachMedia(videoRef.current);
-      } else {
+
+        hls.on(Hls.Events.MANIFEST_PARSED, () => {
+          console.log("HLS READY");
+
+          videoRef.current.play().catch(() => {});
+        });
+
+        hls.on(Hls.Events.ERROR, (event, data) => {
+          console.error("HLS ERROR:", data);
+
+          if (data.fatal) {
+            switch (data.type) {
+              case Hls.ErrorTypes.NETWORK_ERROR:
+                hls.startLoad();
+                break;
+
+              case Hls.ErrorTypes.MEDIA_ERROR:
+                hls.recoverMediaError();
+                break;
+
+              default:
+                hls.destroy();
+                break;
+            }
+          }
+        });
+
+      } else if (videoRef.current.canPlayType("application/vnd.apple.mpegurl")) {
         videoRef.current.src = url;
+        videoRef.current.addEventListener("loadedmetadata", () => {
+          videoRef.current.play();
+        });
       }
     } catch (e) {
-      console.log(e);
+      console.error("STREAM LOAD ERROR:", e);
     }
   }
 
+  // ======================
+  // SOCKET
+  // ======================
   function initSocket() {
     socketRef.current = io(SOCKET_URL, {
       auth: { token, guestId, guestName },
@@ -105,13 +146,8 @@ export default function Watch() {
 
     socketRef.current.on("viewerCount", setViewerCount);
 
-    socketRef.current.on("chatLocked", () => {
-      setChatLocked(true);
-    });
-
-    socketRef.current.on("chatUnlocked", () => {
-      setChatLocked(false);
-    });
+    socketRef.current.on("chatLocked", () => setChatLocked(true));
+    socketRef.current.on("chatUnlocked", () => setChatLocked(false));
 
     socketRef.current.on("youAreMuted", ({ secondsLeft }) => {
       setMuted(true);
@@ -132,6 +168,9 @@ export default function Watch() {
     });
   }
 
+  // ======================
+  // SEND MESSAGE
+  // ======================
   function send() {
     if (muted || (!isAdmin && chatLocked) || !input.trim()) return;
 
@@ -176,153 +215,108 @@ export default function Watch() {
 
   function share() {
     const url = window.location.href;
-    navigator.clipboard.writeText(url).then(() => showToast());
-  }
-
-  function showToast() {
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    navigator.clipboard.writeText(url).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    });
   }
 
   return (
     <>
-      <div className="h-screen bg-black text-white flex flex-col md:flex-row overflow-hidden">
+      <div className="h-screen bg-black text-white flex flex-col md:flex-row">
 
         {/* VIDEO */}
         <div className="flex-1 flex flex-col">
 
-          <div className="flex justify-between items-center px-4 py-3 bg-black border-b border-neutral-800">
-
-            <div className="text-sm truncate max-w-[60%]">
+          <div className="flex justify-between items-center px-4 py-3 border-b border-neutral-800">
+            <div className="text-sm">
               👤 {token ? user?.name : guestName}
             </div>
 
             <div className="flex gap-2">
-
               {isAdmin && (
                 <>
-                  <button
-                    onClick={lockChat}
-                    className="bg-yellow-600 px-3 py-1 rounded text-xs"
-                  >
-                    Lock Chat
+                  <button onClick={lockChat} className="bg-yellow-600 px-3 py-1 rounded text-xs">
+                    Lock
                   </button>
-
-                  <button
-                    onClick={unlockChat}
-                    className="bg-green-600 px-3 py-1 rounded text-xs"
-                  >
-                    Unlock Chat
+                  <button onClick={unlockChat} className="bg-green-600 px-3 py-1 rounded text-xs">
+                    Unlock
                   </button>
                 </>
               )}
 
-              <button
-                onClick={share}
-                className="bg-blue-600 px-3 py-1 rounded text-xs"
-              >
+              <button onClick={share} className="bg-blue-600 px-3 py-1 rounded text-xs">
                 Share
               </button>
 
-              <button
-                onClick={logout}
-                className="bg-red-600 px-3 py-1 rounded text-xs"
-              >
+              <button onClick={logout} className="bg-red-600 px-3 py-1 rounded text-xs">
                 Logout
               </button>
-
             </div>
           </div>
 
-          <div className="w-full bg-black aspect-video">
+          <div className="aspect-video">
             <video
               ref={videoRef}
               controls
               autoPlay
+              muted   // 🔥 REQUIRED
               playsInline
-              className="w-full h-full object-contain"
+              className="w-full h-full"
             />
           </div>
         </div>
 
         {/* CHAT */}
-        <div className="md:w-[400px] w-full flex flex-col bg-neutral-950 border-t md:border-t-0 md:border-l border-neutral-800">
+        <div className="md:w-[400px] flex flex-col border-l border-neutral-800">
 
-          <div className="p-3 border-b border-neutral-800 text-sm">
+          <div className="p-3 border-b text-sm">
             👁 {viewerCount} watching
           </div>
 
           {chatLocked && !isAdmin && (
             <div className="bg-red-600 text-center text-xs py-1">
-              Chat locked by admin
+              Chat locked
             </div>
           )}
 
           {muted && (
             <div className="bg-yellow-600 text-center text-xs py-1">
-              You are muted ({muteSeconds}s)
+              Muted ({muteSeconds}s)
             </div>
           )}
 
-          <div
-            ref={chatRef}
-            className="flex-1 overflow-y-auto p-3 space-y-2"
-          >
+          <div ref={chatRef} className="flex-1 overflow-y-auto p-3 space-y-2">
             {messages.map((m) => (
-              <div
-                key={m.id}
-                className={`p-2 rounded text-sm ${
-                  m.deleted
-                    ? "bg-neutral-800 text-gray-400 italic"
-                    : "bg-neutral-900"
-                }`}
-              >
-                <div className="flex justify-between gap-2">
+              <div key={m.id} className="p-2 bg-neutral-900 rounded text-sm">
+
+                <div className="flex justify-between">
 
                   <div>
-                    <b
-                      className={
-                        m.role === "ADMIN"
-                          ? "text-red-400"
-                          : m.role === "GUEST"
-                          ? "text-green-400"
-                          : "text-blue-400"
-                      }
-                    >
+                    <b className={
+                      m.role === "ADMIN"
+                        ? "text-red-400"
+                        : m.role === "GUEST"
+                        ? "text-green-400"
+                        : "text-blue-400"
+                    }>
                       {m.user}
-                    </b>
-                    : {m.message}
+                    </b>: {m.message}
                   </div>
 
                   {isAdmin && !m.deleted && (
                     <div className="flex gap-2 text-xs">
 
-                      {/* Admin message → delete only */}
+                      {/* Admin msg → delete only */}
                       {m.role === "ADMIN" && (
-                        <button
-                          onClick={() => deleteMsg(m.id)}
-                          className="text-red-400"
-                        >
-                          ❌
-                        </button>
+                        <button onClick={() => deleteMsg(m.id)} className="text-red-400">❌</button>
                       )}
 
-                      {/* User or guest message → delete + mute */}
+                      {/* Others → delete + mute */}
                       {m.role !== "ADMIN" && (
                         <>
-                          <button
-                            onClick={() => deleteMsg(m.id)}
-                            className="text-red-400"
-                          >
-                            ❌
-                          </button>
-
-                          <button
-                            onClick={() => muteUser(m.userId)}
-                            className="text-yellow-400"
-                          >
-                            🔇
-                          </button>
+                          <button onClick={() => deleteMsg(m.id)} className="text-red-400">❌</button>
+                          <button onClick={() => muteUser(m.userId)} className="text-yellow-400">🔇</button>
                         </>
                       )}
 
@@ -334,18 +328,18 @@ export default function Watch() {
             ))}
           </div>
 
-          <div className="p-2 flex gap-2 border-t border-neutral-800">
+          <div className="p-2 flex gap-2 border-t">
             <input
               value={input}
               disabled={muted || (!isAdmin && chatLocked)}
               onChange={(e) => setInput(e.target.value)}
-              className="flex-1 px-3 py-2 rounded bg-neutral-800 text-sm"
+              className="flex-1 px-3 py-2 bg-neutral-800 rounded text-sm"
               placeholder={
                 muted
-                  ? "You are muted..."
+                  ? "Muted..."
                   : chatLocked && !isAdmin
-                  ? "Chat locked by admin"
-                  : "Type a message"
+                  ? "Chat locked"
+                  : "Type message"
               }
               onKeyDown={(e) => e.key === "Enter" && send()}
             />
@@ -353,7 +347,7 @@ export default function Watch() {
             <button
               onClick={send}
               disabled={muted || (!isAdmin && chatLocked)}
-              className="px-4 rounded bg-blue-500 text-sm"
+              className="px-4 bg-blue-500 rounded text-sm"
             >
               Send
             </button>
@@ -363,7 +357,7 @@ export default function Watch() {
       </div>
 
       {copied && (
-        <div className="fixed bottom-6 right-6 bg-green-600 px-4 py-2 rounded shadow text-sm">
+        <div className="fixed bottom-6 right-6 bg-green-600 px-4 py-2 rounded">
           Link copied ✓
         </div>
       )}

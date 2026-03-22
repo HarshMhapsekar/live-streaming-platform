@@ -5,16 +5,13 @@ import {
   OnGatewayConnection,
   OnGatewayDisconnect,
 } from '@nestjs/websockets';
-import { Inject } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
 import { Server, Socket } from 'socket.io';
 import * as jwt from 'jsonwebtoken';
-import Redis from 'ioredis';
+import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'crypto';
 
 interface ConnectedUser {
   type: 'user' | 'guest';
-  email?: string;
   sub?: number;
   role?: 'ADMIN' | 'USER';
   guestId?: string;
@@ -22,9 +19,7 @@ interface ConnectedUser {
 }
 
 @WebSocketGateway({
-  cors: {
-    origin: '*',
-  },
+  cors: { origin: '*' },
 })
 export class ChatGateway
   implements OnGatewayConnection, OnGatewayDisconnect
@@ -32,21 +27,29 @@ export class ChatGateway
   @WebSocketServer()
   server: Server;
 
-  constructor(
-    @Inject('REDIS_CLIENT') private readonly redis: Redis,
-    private readonly configService: ConfigService,
-  ) {}
+  constructor(private configService: ConfigService) {}
 
-  /* ======================
-     CONNECTION
-  ====================== */
+  // ======================
+  // IN-MEMORY STORAGE
+  // ======================
+  private messages = new Map<number, any[]>();
+  private viewers = new Map<number, Set<string>>();
+  private mutedUsers = new Map<string, number>(); // streamId:userId → timestamp
+  private chatLocked = new Map<number, boolean>();
+
+  // ======================
+  // CONNECTION
+  // ======================
   handleConnection(client: Socket) {
     try {
       const { token, guestId, guestName } = client.handshake.auth || {};
 
       if (token) {
         const secret = this.configService.get<string>('JWT_SECRET');
-        if (!secret) throw new Error('JWT_SECRET missing');
+
+        if (!secret) {
+          throw new Error('JWT_SECRET not defined');
+        }
 
         const decoded: any = jwt.verify(token, secret);
 
@@ -56,113 +59,101 @@ export class ChatGateway
           sub: decoded.sub,
           role: decoded.role,
         };
+      } else {
+        const id = guestId || randomUUID();
 
-        return;
+        client.data.user = {
+          type: 'guest',
+          guestId: id,
+          name: guestName || `Guest_${id.slice(0, 5)}`,
+        };
       }
-
-      const finalGuestId = guestId || randomUUID();
-      const finalGuestName =
-        guestName && guestName.trim() !== ''
-          ? guestName
-          : `Guest_${finalGuestId.slice(0, 5)}`;
-
-      client.data.user = {
-        type: 'guest',
-        guestId: finalGuestId,
-        name: finalGuestName,
-      };
-    } catch (err) {
+    } catch {
       client.disconnect();
     }
   }
 
-  /* ======================
-     DISCONNECT
-  ====================== */
-  async handleDisconnect(client: Socket) {
+  // ======================
+  // DISCONNECT
+  // ======================
+  handleDisconnect(client: Socket) {
     const streamId = client.data.streamId;
     if (!streamId) return;
 
-    const user: ConnectedUser = client.data.user;
+    const user = client.data.user;
     const viewerId =
       user?.type === 'user' ? user.sub : user?.guestId;
 
-    if (!viewerId) return;
+    const set = this.viewers.get(streamId);
 
-    const viewerKey = `stream:viewers:${streamId}`;
+    if (set && viewerId) {
+      set.delete(viewerId.toString());
+    }
 
-    await this.redis.srem(viewerKey, viewerId.toString());
-    const count = await this.redis.scard(viewerKey);
-
-    this.server.to(`stream-${streamId}`).emit('viewerCount', count);
+    this.server.to(`stream-${streamId}`).emit(
+      'viewerCount',
+      set?.size || 0,
+    );
   }
 
-  /* ======================
-     JOIN STREAM
-  ====================== */
+  // ======================
+  // JOIN STREAM
+  // ======================
   @SubscribeMessage('joinStream')
-  async joinStream(client: Socket, streamId: number) {
+  joinStream(client: Socket, streamId: number) {
     client.join(`stream-${streamId}`);
     client.data.streamId = streamId;
 
-    const user: ConnectedUser = client.data.user;
+    const user = client.data.user;
     const viewerId =
       user.type === 'user' ? user.sub : user.guestId;
 
-    if (!viewerId) return;
+    if (!this.viewers.has(streamId)) {
+      this.viewers.set(streamId, new Set());
+    }
 
-    const viewerKey = `stream:viewers:${streamId}`;
-    await this.redis.sadd(viewerKey, viewerId.toString());
+    const viewersSet = this.viewers.get(streamId)!;
+    viewersSet.add(viewerId.toString());
 
-    const count = await this.redis.scard(viewerKey);
-    this.server.to(`stream-${streamId}`).emit('viewerCount', count);
-
-    const history = await this.redis.lrange(
-      `livechat:stream:${streamId}`,
-      0,
-      50,
+    this.server.to(`stream-${streamId}`).emit(
+      'viewerCount',
+      viewersSet.size,
     );
 
-    client.emit(
-      'chatHistory',
-      history.map((m) => JSON.parse(m)).reverse(),
-    );
+    const history = this.messages.get(streamId) || [];
+    client.emit('chatHistory', history.slice(-50));
+
+    if (this.chatLocked.get(streamId)) {
+      client.emit('chatLocked');
+    }
   }
 
-  /* ======================
-     CHAT MESSAGE
-  ====================== */
+  // ======================
+  // CHAT MESSAGE
+  // ======================
   @SubscribeMessage('chatMessage')
-  async chatMessage(
-    client: Socket,
-    data: { streamId: number; message: string },
-  ) {
-    const user: ConnectedUser = client.data.user;
+  chatMessage(client: Socket, data: any) {
+    const user = client.data.user;
+    const streamId = data.streamId;
+
     const viewerId =
       user.type === 'user' ? user.sub : user.guestId;
 
-    if (!viewerId) return;
+    const muteKey = `${streamId}:${viewerId}`;
+    const muteUntil = this.mutedUsers.get(muteKey);
 
-    // 🔒 ADMIN CHAT LOCK CHECK
-    const chatLockKey = `stream:chatlock:${data.streamId}`;
-    const chatLocked = await this.redis.exists(chatLockKey);
-
-    if (chatLocked && user.role !== 'ADMIN') {
-      client.emit('chatLocked');
+    if (muteUntil && Date.now() < muteUntil) {
+      const seconds = Math.floor((muteUntil - Date.now()) / 1000);
+      client.emit('youAreMuted', { secondsLeft: seconds });
       return;
     }
 
-    const muteKey = `stream:mute:${data.streamId}:${viewerId}`;
-    const ttl = await this.redis.ttl(muteKey);
-
-    if (ttl > 0) {
-      client.emit('youAreMuted', {
-        secondsLeft: ttl,
-      });
+    // 🔥 CHAT LOCK → ONLY ADMIN CAN SEND
+    if (this.chatLocked.get(streamId) && user.role !== 'ADMIN') {
       return;
     }
 
-    const chat = {
+    const msg = {
       id: randomUUID(),
       user: user.name,
       userId: viewerId,
@@ -172,149 +163,85 @@ export class ChatGateway
       deleted: false,
     };
 
-    const key = `livechat:stream:${data.streamId}`;
-    await this.redis.lpush(key, JSON.stringify(chat));
-    await this.redis.ltrim(key, 0, 99);
+    if (!this.messages.has(streamId)) {
+      this.messages.set(streamId, []);
+    }
 
-    this.server
-      .to(`stream-${data.streamId}`)
-      .emit('chatMessage', chat);
+    const msgs = this.messages.get(streamId)!;
+    msgs.push(msg);
+
+    this.server.to(`stream-${streamId}`).emit('chatMessage', msg);
   }
 
-  /* ======================
-     ADMIN LOCK CHAT
-  ====================== */
-  @SubscribeMessage('adminLockChat')
-  async lockChat(client: Socket, data: { streamId: number }) {
-    const user: ConnectedUser = client.data.user;
-
-    if (user.type !== 'user' || user.role !== 'ADMIN') return;
-
-    const key = `stream:chatlock:${data.streamId}`;
-
-    await this.redis.set(key, '1');
-
-    this.server
-      .to(`stream-${data.streamId}`)
-      .emit('chatLocked');
-  }
-
-  /* ======================
-     ADMIN UNLOCK CHAT
-  ====================== */
-  @SubscribeMessage('adminUnlockChat')
-  async unlockChat(client: Socket, data: { streamId: number }) {
-    const user: ConnectedUser = client.data.user;
-
-    if (user.type !== 'user' || user.role !== 'ADMIN') return;
-
-    const key = `stream:chatlock:${data.streamId}`;
-
-    await this.redis.del(key);
-
-    this.server
-      .to(`stream-${data.streamId}`)
-      .emit('chatUnlocked');
-  }
-
-  /* ======================
-     ADMIN DELETE MESSAGE
-  ====================== */
+  // ======================
+  // DELETE MESSAGE
+  // ======================
   @SubscribeMessage('adminDeleteMessage')
-  async deleteMessage(
-    client: Socket,
-    data: { streamId: number; messageId: string },
-  ) {
-    const user: ConnectedUser = client.data.user;
+  deleteMessage(client: Socket, data: any) {
+    const user = client.data.user;
 
     if (user.type !== 'user' || user.role !== 'ADMIN') return;
 
-    const key = `livechat:stream:${data.streamId}`;
-    const messages = await this.redis.lrange(key, 0, -1);
+    const msgs = this.messages.get(data.streamId) || [];
 
-    const updated = messages.map((m) => {
-      const msg = JSON.parse(m);
-
-      if (msg.id === data.messageId) {
-        msg.deleted = true;
-        msg.message = 'This message was deleted';
+    msgs.forEach((m) => {
+      if (m.id === data.messageId) {
+        m.deleted = true;
+        m.message = 'This message was deleted';
       }
-
-      return JSON.stringify(msg);
     });
 
-    await this.redis.del(key);
-    if (updated.length) {
-      await this.redis.rpush(key, ...updated);
-    }
-
-    this.server
-      .to(`stream-${data.streamId}`)
-      .emit('chatMessageUpdated', {
-        messageId: data.messageId,
-      });
+    this.server.to(`stream-${data.streamId}`).emit(
+      'chatMessageUpdated',
+      { messageId: data.messageId },
+    );
   }
 
-  /* ======================
-     ADMIN MUTE USER
-  ====================== */
+  // ======================
+  // MUTE USER
+  // ======================
   @SubscribeMessage('adminMuteUser')
-  async muteUser(
-    client: Socket,
-    data: { streamId: number; userId: string },
-  ) {
-    const user: ConnectedUser = client.data.user;
+  muteUser(client: Socket, data: any) {
+    const user = client.data.user;
 
     if (user.type !== 'user' || user.role !== 'ADMIN') return;
 
-    const muteKey = `stream:mute:${data.streamId}:${data.userId}`;
+    const key = `${data.streamId}:${data.userId}`;
+    const expire = Date.now() + 90000; // 90 sec
 
-    await this.redis.set(muteKey, '1', 'EX', 90);
+    this.mutedUsers.set(key, expire);
 
-    const sockets = await this.server
-      .in(`stream-${data.streamId}`)
-      .fetchSockets();
-
-    for (const s of sockets) {
-      const u = s.data.user;
-
-      const id =
-        u.type === 'user' ? u.sub : u.guestId;
-
-      if (id?.toString() === data.userId.toString()) {
-        s.emit('youAreMuted', { secondsLeft: 90 });
-      }
-    }
+    // Notify user instantly
+    this.server.to(`stream-${data.streamId}`).emit('userMuted', {
+      userId: data.userId,
+    });
   }
 
-  /* ======================
-     ADMIN UNMUTE USER
-  ====================== */
-  @SubscribeMessage('adminUnmuteUser')
-  async unmuteUser(
-    client: Socket,
-    data: { streamId: number; userId: string },
-  ) {
-    const user: ConnectedUser = client.data.user;
+  // ======================
+  // LOCK CHAT
+  // ======================
+  @SubscribeMessage('adminLockChat')
+  lockChat(client: Socket, data: any) {
+    const user = client.data.user;
 
     if (user.type !== 'user' || user.role !== 'ADMIN') return;
 
-    const muteKey = `stream:mute:${data.streamId}:${data.userId}`;
-    await this.redis.del(muteKey);
+    this.chatLocked.set(data.streamId, true);
 
-    const sockets = await this.server
-      .in(`stream-${data.streamId}`)
-      .fetchSockets();
+    this.server.to(`stream-${data.streamId}`).emit('chatLocked');
+  }
 
-    for (const s of sockets) {
-      const u = s.data.user;
+  // ======================
+  // UNLOCK CHAT
+  // ======================
+  @SubscribeMessage('adminUnlockChat')
+  unlockChat(client: Socket, data: any) {
+    const user = client.data.user;
 
-      const id =
-        u.type === 'user' ? u.sub : u.guestId;
+    if (user.type !== 'user' || user.role !== 'ADMIN') return;
 
-      if (id?.toString() === data.userId.toString()) {
-        s.emit('userUnmuted');
-      }
-    }
+    this.chatLocked.set(data.streamId, false);
+
+    this.server.to(`stream-${data.streamId}`).emit('chatUnlocked');
   }
 }

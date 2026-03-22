@@ -3,13 +3,13 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { StreamsService } from './streams.service';
 import { StreamsController } from './streams.controller';
 import { Stream } from './streams.entity';
-import { RedisModule } from '../redis/redis.module';
+// import { RedisModule } from '../redis/redis.module';
 import { StreamViewerService } from './streams.viewer.service';
 
 @Module({
   imports: [
     TypeOrmModule.forFeature([Stream]),
-    RedisModule,
+    // RedisModule,
   ],
   controllers: [StreamsController],
   providers: [

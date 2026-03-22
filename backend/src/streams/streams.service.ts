@@ -1,6 +1,5 @@
 import {
   Injectable,
-  Inject,
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
@@ -8,7 +7,6 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import { Stream } from './streams.entity';
 import { randomUUID } from 'crypto';
-import Redis from 'ioredis';
 import { StreamViewerService } from './streams.viewer.service';
 
 @Injectable()
@@ -17,13 +15,15 @@ export class StreamsService {
     @InjectRepository(Stream)
     private streamRepo: Repository<Stream>,
 
-    @Inject('REDIS_CLIENT')
-    private readonly redis: Redis,
-
     private readonly viewerService: StreamViewerService,
   ) {}
 
-  // ✅ CREATE
+  // 🔥 IN-MEMORY CHAT LOCK
+  private chatLocked = new Map<number, boolean>();
+
+  // ======================
+  // CREATE STREAM
+  // ======================
   async createStream(hostId: number, title: string) {
     const stream = this.streamRepo.create({
       host_id: hostId,
@@ -35,7 +35,9 @@ export class StreamsService {
     return this.streamRepo.save(stream);
   }
 
-  // ✅ LIST ADMIN STREAMS
+  // ======================
+  // LIST ADMIN STREAMS
+  // ======================
   async getStreamsByHost(hostId: number) {
     return this.streamRepo.find({
       where: { host_id: hostId },
@@ -43,7 +45,9 @@ export class StreamsService {
     });
   }
 
-  // ✅ START STREAM (OWNERSHIP CHECK)
+  // ======================
+  // START STREAM
+  // ======================
   async startStream(streamId: number, user: any) {
     const stream = await this.streamRepo.findOne({
       where: { id: streamId },
@@ -60,7 +64,9 @@ export class StreamsService {
     });
   }
 
-  // ✅ END STREAM (LOCK CHAT + CLEANUP)
+  // ======================
+  // END STREAM
+  // ======================
   async endStream(streamId: number, user: any) {
     const stream = await this.streamRepo.findOne({
       where: { id: streamId },
@@ -78,32 +84,37 @@ export class StreamsService {
       ended_at: new Date(),
     });
 
-    // 🔥 cleanup
-    await this.redis.set(
-  `chat:locked:stream:${streamId}`,
-  '1',
-  'EX',
-  60 * 60
-);
+    // 🔥 LOCK CHAT (IN-MEMORY)
+    this.chatLocked.set(streamId, true);
 
-    await this.redis.del(`livechat:stream:${streamId}`);
-    await this.redis.set(`chat:locked:stream:${streamId}`, '1');
+    // 🔥 RESET VIEWERS
     await this.viewerService.resetViewers(streamId);
 
     return { message: 'Stream ended' };
   }
 
+  // ======================
+  // GET LIVE STREAMS
+  // ======================
   async getLiveStreams() {
-  return this.streamRepo.find({
-    where: { status: 'LIVE' },
-    select: ['id', 'title', 'status', 'created_at'],
-    order: { created_at: 'DESC' },
-  });
-}
+    return this.streamRepo.find({
+      where: { status: 'LIVE' },
+      select: ['id', 'title', 'status', 'created_at'],
+      order: { created_at: 'DESC' },
+    });
+  }
 
-
-  // 🌍 PUBLIC
+  // ======================
+  // GET STREAM
+  // ======================
   async getStream(id: number) {
     return this.streamRepo.findOne({ where: { id } });
+  }
+
+  // ======================
+  // CHECK CHAT LOCK (optional use)
+  // ======================
+  isChatLocked(streamId: number): boolean {
+    return this.chatLocked.get(streamId) || false;
   }
 }

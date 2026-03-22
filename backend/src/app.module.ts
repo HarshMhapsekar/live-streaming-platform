@@ -3,7 +3,7 @@ import { TypeOrmModule } from '@nestjs/typeorm';
 import { ConfigModule } from '@nestjs/config';
 import { AuthModule } from './auth/auth.module';
 import { StreamsModule } from './streams/streams.module';
-import { RedisModule } from './redis/redis.module';
+// import { RedisModule } from './redis/redis.module';
 import { ChatModule } from './chat/chat.module';
 
 @Module({
@@ -23,7 +23,7 @@ import { ChatModule } from './chat/chat.module';
     }),
     AuthModule,
     StreamsModule,
-    RedisModule,
+    // RedisModule,
 
     ChatModule,
   ],
